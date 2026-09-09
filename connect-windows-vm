@@ -1,60 +1,207 @@
 #!/bin/bash
-#
-# connect-windows-vm - Connect to Windows VM via RDP
-#
-# This script connects to a Windows VM using Wayland FreeRDP client.
-# It retrieves credentials from secret-tool and finds the VM's IP automatically.
-#
-# Usage: connect-windows-vm
+# =============================================================================
+# connect-windows-vm - Conexão Inteligente via RDP para VMs Windows
+# =============================================================================
+set -e
+
+get_windows_vms() {
+    virsh -c qemu:///system list --all --name 2>/dev/null | grep -iE 'win10|win11|rdp' || true
+}
+
+show_available_vms() {
+    echo ""
+    echo "VMs Windows 10/11 disponíveis no sistema:"
+    local vms
+    vms=$(get_windows_vms)
+    if [ -z "$vms" ]; then
+        echo "  (Nenhuma VM encontrada com padrão win10/win11/rdp)"
+    else
+        while IFS= read -r vm; do
+            local state
+            state=$(virsh -c qemu:///system domstate "$vm" 2>/dev/null || echo "desconhecido")
+            if [ "$vm" = "win11" ]; then
+                printf "  • %-16s [%s]  <-- Padrão\n" "$vm" "$state"
+            else
+                printf "  • %-16s [%s]\n" "$vm" "$state"
+            fi
+        done <<< "$vms"
+    fi
+    echo ""
+}
 
 show_help() {
     cat << EOF
-connect-windows-vm - Connect to Windows VM via RDP
+Uso: $(basename "$0") [OPÇÕES] [VM] [USUÁRIO]
 
-This script connects to a Windows VM using Wayland FreeRDP client.
-It retrieves credentials from secret-tool and finds the VM's IP automatically.
+Opções de Tela:
+  -f, --fullscreen  Tela cheia nativa sem bordas pretas (Ctrl+Alt+Enter alterna)
+  -w, --window      Janela normal redimensionável
+  --sdl             Usa o cliente SDL3 (sdl-freerdp3)
+  --wl              Usa o cliente experimental wlfreerdp3
+  -h, --help        Exibe esta ajuda
 
-Usage: $(basename "$0")
-
-Dependencies:
-  - wlfreerdp3: Install using package manager
-  - secret-tool: For credential management
-  - libvirt: For VM IP detection
-  - Running Windows VM on default libvirt network
-
-Configuration:
-  - Store credentials with: secret-tool store --label="..." server RDP
-  - User credentials are expected to be 'user' and '123' (update script as needed)
-
-Examples:
-  $(basename "$0")
-
+Exemplos:
+  $(basename "$0")              # Conecta na VM 'win11'
+  $(basename "$0") -f           # Conecta em tela cheia nativa
+  $(basename "$0") RDPWindows   # Conecta na VM 'RDPWindows'
 EOF
+    show_available_vms
 }
 
-if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
-    show_help
-    exit 0
+FULLSCREEN=false
+BACKEND="x11"
+ARGS=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) show_help; exit 0 ;;
+        -f|--fullscreen) FULLSCREEN=true; shift ;;
+        -w|--window) FULLSCREEN=false; shift ;;
+        --sdl) BACKEND="sdl"; shift ;;
+        --wl) BACKEND="wl"; shift ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+
+AVAILABLE_VMS=$(get_windows_vms)
+DEFAULT_VM="win11"
+SELECTED_VM=""
+TARGET_USER=""
+
+if [ ${#ARGS[@]} -ge 1 ]; then
+    ARG1="${ARGS[0]}"
+    if echo "$AVAILABLE_VMS" | grep -qx "$ARG1"; then
+        SELECTED_VM="$ARG1"
+        TARGET_USER="${ARGS[1]:-ochi}"
+    elif [ ${#ARGS[@]} -eq 1 ] && ! virsh -c qemu:///system dominfo "$ARG1" &>/dev/null; then
+        echo "Aviso: '$ARG1' não é uma VM Windows conhecida."
+        echo "Opções válidas:"
+        show_available_vms
+        exit 1
+    else
+        SELECTED_VM="$ARG1"
+        TARGET_USER="${ARGS[1]:-ochi}"
+    fi
+else
+    SELECTED_VM="$DEFAULT_VM"
+    TARGET_USER="ochi"
 fi
 
-# Retrieve password from secret-tool
-PASS=$(secret-tool lookup server RDP)
-if [ -z "$PASS" ]; then
-    echo "Error: Could not retrieve password from secret-tool"
-    echo "Set credentials with: secret-tool store --label=\"RDP\" server RDP"
+if ! virsh -c qemu:///system dominfo "$SELECTED_VM" &>/dev/null; then
+    echo "Erro: A VM '$SELECTED_VM' não existe no libvirt."
+    show_available_vms
     exit 1
 fi
 
-# Get VM IP from libvirt DHCP leases
-VMIP=$(sudo virsh net-dhcp-leases default 2>/dev/null | grep -o '192\.168\.[0-9]\{1,3\}\.[0-9]\{1,3\}' | head -n1)
+USER="$TARGET_USER"
+
+# 1. Iniciar a VM se estiver desligada
+VM_STATE=$(LANG=C virsh -c qemu:///system domstate "$SELECTED_VM" 2>/dev/null || echo "unknown")
+
+if [[ "$VM_STATE" != "running" && "$VM_STATE" != "executando" ]]; then
+    echo "A VM '$SELECTED_VM' está desligada ($VM_STATE). Iniciando..."
+    virsh -c qemu:///system start "$SELECTED_VM" >/dev/null
+    echo -n "Aguardando a VM inicializar e obter IP na rede"
+    
+    IP_FOUND=""
+    for i in {1..45}; do
+        IP_FOUND=$(virsh -c qemu:///system domifaddr "$SELECTED_VM" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1 || true)
+        if [ -n "$IP_FOUND" ]; then
+            break
+        fi
+        echo -n "."
+        sleep 1
+    done
+    echo ""
+
+    if [ -z "$IP_FOUND" ]; then
+        echo "Erro: A VM iniciou mas não obteve IP após 45 segundos."
+        exit 1
+    fi
+fi
+
+# 2. Detectar IP dinâmico da VM
+VMIP=$(virsh -c qemu:///system domifaddr "$SELECTED_VM" 2>/dev/null | awk '/ipv4/ {print $4}' | cut -d/ -f1 | head -n1 || true)
 if [ -z "$VMIP" ]; then
-    echo "Error: Could not determine VM IP address"
-    echo "Make sure a Windows VM is running on the default libvirt network"
+    VMIP=$(virsh -c qemu:///system net-dhcp-leases default 2>/dev/null | grep -i "$SELECTED_VM" | awk '{print $5}' | cut -d/ -f1 | head -n1 || true)
+fi
+
+if [ -z "$VMIP" ]; then
+    echo "Erro: Não foi possível detectar o IP da VM '$SELECTED_VM'."
     exit 1
 fi
 
-echo "Connecting to Windows VM at $VMIP..."
+# 3. Aguardar a porta 3389 do RDP responder
+echo -n "Verificando serviço RDP em $VMIP:3389"
+PORT_OPEN=false
+for i in {1..30}; do
+    if nc -z -w 1 "$VMIP" 3389 2>/dev/null; then
+        PORT_OPEN=true
+        break
+    fi
+    echo -n "."
+    sleep 1
+done
+echo ""
 
-# Connect to the Windows VM via RDP
-wlfreerdp3 +window-drag +aero +home-drive +clipboard /smart-sizing /d:AzureAD /sec:tls /sound:sys:pulse /u:user /p:123 /v:$VMIP:3389
+if ! $PORT_OPEN; then
+    echo "Aviso: A porta 3389 não respondeu a tempo. Tentando conectar mesmo assim..."
+fi
 
+# 4. Recuperar senha do secret-tool
+PASS=$(secret-tool lookup service win11 user "$USER" 2>/dev/null || echo "")
+if [ -z "$PASS" ]; then
+    PASS=$(secret-tool lookup service win11 user "${USER^^}" 2>/dev/null || echo "")
+fi
+if [ -z "$PASS" ]; then
+    PASS=$(secret-tool lookup WIN11 "$USER" 2>/dev/null || secret-tool lookup WIN11 "${USER^^}" 2>/dev/null || echo "")
+fi
+if [ -z "$PASS" ]; then
+    PASS=$(secret-tool lookup server RDP 2>/dev/null || echo "")
+fi
+
+if [ -z "$PASS" ]; then
+    echo "Aviso: Nenhuma senha salva para '$USER'."
+    read -rsp "Digite a senha para $USER: " PASS
+    echo ""
+fi
+
+# 5. Configurar modo de exibição e cliente
+# 5. Configurar modo de exibição e cliente
+DISPLAY_ARGS=()
+if $FULLSCREEN; then
+    # Tela cheia real 1080p, sem bordas pretas, com escala de 125% e barra flutuante para desencaixar
+    DISPLAY_ARGS+=( "/f" "/w:1920" "/h:1080" "/smart-sizing" "/scale-desktop:125" "/floatbar:show:fullscreen,default:visible" )
+else
+    # Janela inicial com resolução confortável do display (1536x864 com escala 125%)
+    DISPLAY_ARGS+=( "/w:1536" "/h:864" "/smart-sizing" "/scale-desktop:125" )
+fi
+
+# Desativar VA-API experimental no FreeRDP (o decoder VA-API do FreeRDP 3 causa tela preta no Linux/Wayland)
+export LIBVA_DRIVER_NAME=invalid
+
+# Selecionar cliente FreeRDP 3
+if [ "$BACKEND" = "sdl" ] && command -v sdl-freerdp3 &>/dev/null; then
+    CLIENT="sdl-freerdp3"
+    export SDL_VIDEODRIVER=wayland
+    export SDL_VIDEO_WAYLAND_SCALE_TO_DISPLAY=1
+elif [ "$BACKEND" = "wl" ] && command -v wlfreerdp3 &>/dev/null; then
+    CLIENT="wlfreerdp3"
+else
+    CLIENT="xfreerdp3"
+fi
+
+echo "Conectando via $CLIENT ($VMIP) como $USER..."
+
+exec "$CLIENT" \
+    /v:"$VMIP:3389" \
+    /u:"$USER" \
+    /p:"$PASS" \
+    "${DISPLAY_ARGS[@]}" \
+    /gdi:sw \
+    /network:auto \
+    +clipboard \
+    +home-drive \
+    /sound:sys:pulse \
+    /microphone:sys:pulse \
+    /cert:tofu
