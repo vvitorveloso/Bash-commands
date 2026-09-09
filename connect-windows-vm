@@ -177,9 +177,6 @@ else
     DISPLAY_ARGS+=( "/w:1536" "/h:864" "/smart-sizing" "/scale-desktop:125" )
 fi
 
-# Desativar VA-API experimental no FreeRDP (o decoder VA-API do FreeRDP 3 causa tela preta no Linux/Wayland)
-export LIBVA_DRIVER_NAME=invalid
-
 # Selecionar cliente FreeRDP 3
 if [ "$BACKEND" = "sdl" ] && command -v sdl-freerdp3 &>/dev/null; then
     CLIENT="sdl-freerdp3"
@@ -198,8 +195,6 @@ exec "$CLIENT" \
     /u:"$USER" \
     /p:"$PASS" \
     "${DISPLAY_ARGS[@]}" \
-    /gdi:sw \
-    /network:auto \
     +clipboard \
     +home-drive \
     /sound:sys:pulse \
