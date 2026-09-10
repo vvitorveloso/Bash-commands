@@ -195,6 +195,14 @@ exec "$CLIENT" \
     /u:"$USER" \
     /p:"$PASS" \
     "${DISPLAY_ARGS[@]}" \
+    /gfx:AVC444 \
+    /gdi:hw \
+    /network:auto \
+    +fonts \
+    +aero \
+    +window-drag \
+    +menu-anims \
+    /bpp:32 \
     +clipboard \
     +home-drive \
     /sound:sys:pulse \
