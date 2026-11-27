@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+#
+# trocar-ip - força a troca do IPv4 (PPPoE) de um roteador OpenWrt via SSH.
+#
+# Uso:
+#   trocar-ip                  # usa as configurações padrão abaixo
+#   trocar-ip -H 192.168.0.1   # outro roteador
+#   trocar-ip -n 3 -w 60       # 3 tentativas, 60s de espera com a WAN desligada
+#   trocar-ip -M               # NÃO troca o MAC (só derruba e sobe a interface)
+#
+# Rode a partir da LAN. Se o SSH for pela própria WAN, a conexão cai.
+
+# ----------------------------------------------------------------------------
+# CONFIGURAÇÕES (altere aqui)
+# ----------------------------------------------------------------------------
+ROUTER_HOST="192.168.1.1"   # IP do roteador na LAN
+ROUTER_USER="root"          # usuário SSH
+WAN_IFACE="wan"             # nome da interface no OpenWrt (a do PPPoE)
+MAX_TRIES=5                 # quantas tentativas antes de desistir
+DOWN_WAIT=20                # segundos com a WAN desligada (operadora liberar o IP)
+UP_WAIT=30                  # segundos esperando o PPPoE reconectar
+CHANGE_MAC=1                # 1 = troca o MAC da porta WAN, 0 = não troca
+# ----------------------------------------------------------------------------
+
+usage() {
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+}
+
+while getopts "H:u:i:n:w:t:Mh" opt; do
+    case "$opt" in
+        H) ROUTER_HOST="$OPTARG" ;;
+        u) ROUTER_USER="$OPTARG" ;;
+        i) WAN_IFACE="$OPTARG" ;;
+        n) MAX_TRIES="$OPTARG" ;;
+        w) DOWN_WAIT="$OPTARG" ;;
+        t) UP_WAIT="$OPTARG" ;;
+        M) CHANGE_MAC=0 ;;
+        h|*) usage ;;
+    esac
+done
+
+echo ">> Conectando em ${ROUTER_USER}@${ROUTER_HOST} (interface: ${WAN_IFACE})"
+
+# O bloco abaixo roda NO ROTEADOR (busybox sh). Os valores chegam como argumentos.
+ssh -o ConnectTimeout=10 "${ROUTER_USER}@${ROUTER_HOST}" \
+    sh -s -- "$WAN_IFACE" "$MAX_TRIES" "$DOWN_WAIT" "$UP_WAIT" "$CHANGE_MAC" <<'REMOTE'
+IFACE="$1"
+MAX_TRIES="$2"
+DOWN_WAIT="$3"
+UP_WAIT="$4"
+CHANGE_MAC="$5"
+
+# Porta física usada pela WAN (ex: eth1)
+DEV=$(uci -q get network.$IFACE.device || uci -q get network.$IFACE.ifname)
+
+get_ip() {
+    ifstatus "$IFACE" 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address'
+}
+
+random_mac() {
+    # prefixo 02 = endereço administrado localmente, unicast
+    od -An -N5 -tx1 /dev/urandom | awk '{printf "02:%s:%s:%s:%s:%s", $1,$2,$3,$4,$5}'
+}
+
+OLD=$(get_ip)
+echo "IP atual: ${OLD:-nenhum}"
+
+i=1
+while [ "$i" -le "$MAX_TRIES" ]; do
+    echo
+    echo "== Tentativa $i de $MAX_TRIES =="
+
+    echo "Derrubando $IFACE..."
+    ifdown "$IFACE"
+
+    if [ "$CHANGE_MAC" = "1" ] && [ -n "$DEV" ]; then
+        MAC=$(random_mac)
+        ip link set dev "$DEV" down
+        ip link set dev "$DEV" address "$MAC"
+        ip link set dev "$DEV" up
+        echo "Novo MAC em $DEV: $MAC"
+    fi
+
+    echo "Aguardando ${DOWN_WAIT}s..."
+    sleep "$DOWN_WAIT"
+
+    echo "Subindo $IFACE..."
+    ifup "$IFACE"
+    echo "Aguardando ${UP_WAIT}s pelo PPPoE..."
+    sleep "$UP_WAIT"
+
+    NEW=$(get_ip)
+    echo "IP agora: ${NEW:-nenhum}"
+
+    if [ -n "$NEW" ] && [ "$NEW" != "$OLD" ]; then
+        echo
+        echo "OK! IP trocado: $OLD -> $NEW"
+        exit 0
+    fi
+
+    i=$((i + 1))
+done
+
+echo
+echo "Não consegui trocar o IP depois de $MAX_TRIES tentativas."
+echo "Dica: aumente o tempo com a WAN desligada (-w 60 ou mais)."
+exit 1
+REMOTE
